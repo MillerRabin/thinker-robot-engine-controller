@@ -30,7 +30,16 @@ class ArmPlatform {
   const TickType_t offlineReleaseInterval = pdMS_TO_TICKS(10000);
   SemaphoreHandle_t quaternionSemaphore;
   ArmPart* part;
+  // The platform's turn about the vertical, deg, integrated off its gyro (see dispatchMessage()); its
+  // rate now, deg/s; the gyro frames so far. Written by the CAN task only.
+  volatile float turnDeg = 0.0f;
+  volatile float turnRateDeg = 0.0f;
+  volatile uint32_t gyroFrames = 0;
+  uint64_t gyroAtUs = 0;
 public:
+  float getTurnDeg() const { return turnDeg; }
+  float getTurnRate() const { return turnRateDeg; }
+  uint32_t getGyroFrames() const { return gyroFrames; }
   RemoteBNO imu;
   Barometer barometer;
   Power engines;

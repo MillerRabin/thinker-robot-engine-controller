@@ -207,6 +207,7 @@ private:
   float streamBlockedSec = 0.0f;      // how long this stream has looked blocked in a row
   float streamPlanSpeedLP = 0.0f;     // deg/s, the plan's speed for the block check
   bool blocked = false;
+  float frameOffset = 0.0f;  // see setFrameOffset()
   absolute_time_t streamWaypointAt = 0;  // the last waypoint (streamTo()): a blocked joint's move goes on
   // This stream is the host's back-off from a block (see setStreamRetreat()); asked by the CAN handler,
   // taken up in tick().
@@ -381,9 +382,21 @@ public:
   // mechanical span, or the whole degree scale silently distorts. Pass safeRange to the constructor
   // instead to keep commands away from a physical stop found empirically - it clamps without
   // touching pulseStep. Defaults to the full degreeRange (no extra restriction) when omitted.
-  const float safeMinDegree;
-  const float safeMaxDegree;
+  // rangeSafe*: the servo's own; safe*: the joint's frame's, the servo's less the frame offset (see
+  // setFrameOffset()) - what every command is checked and clamped against.
+  const float rangeSafeMinDegree;
+  const float rangeSafeMaxDegree;
+  float safeMinDegree;
+  float safeMaxDegree;
   int setDegreeDirect(const float degree);
+  // Runs the joint in a frame turned by offset from the servo's own: every angle it's given, holds and
+  // reports stays where it is, and the servo turns to angle + offset - shoulder-z keeps the arm's
+  // heading as the platform turns under it (ArmShoulder::zHoldTick()). Kept so the command stays in
+  // the servo's safe range: returns the offset taken.
+  float setFrameOffset(float offset);
+  float getFrameOffset() const { return frameOffset; }
+  // Back to the servo's own frame, the command where the servo is (before a calibration, on a release).
+  void foldFrameOffset();
   int setFrequency(const uint freq);
 
   Servo(const uint pin, Range degreeRange, const float homePosition,

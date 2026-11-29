@@ -55,6 +55,7 @@ void ArmShoulder::updateStatusLed(bool calibrating, bool ready) {
   // The one place servos go limp: everywhere else reset() keeps holding (see Servo::reset()). Not on
   // the edge above - that also fires when platform status just stops arriving (see enginesOffEdge()).
   if (platform.enginesOffEdge()) {
+    zHoldOff();
     shoulderY.release();
     shoulderZ.release();
   }
@@ -283,6 +284,89 @@ constexpr uint16_t SHOULDER_DITHER_HALF_PERIOD_MS = 20;
 // ~17deg of sag) no longer runs the correction into STREAM_CORRECTION_MAX_DEG.
 constexpr float SHOULDER_SAG_PER_LOAD_DEG = 6.0f;
 
+// Shoulder-z holds the arm's heading as the platform turns under it: Z runs in a frame turned back by
+// the platform's turn since calibration (Servo::setFrameOffset()), so its command - and the host's
+// shoulder-z, and the wrist's - is the arm's heading in the world, the servo turning the other way by
+// the turn. Off the platform's gyro (ArmPlatform), not the shoulder's IMU: that one is turned by Z
+// itself, and its game rotation vector takes a slow turn into its bias (see trackTick()). Measured live
+// (2026-11-29, the platform turned by hand 55 and 90deg at 13-75 deg/s, Z holding still): the gyro's
+// turn 54.8 and 89.9 against the shoulder IMU's 54.7 and 90.1, and back within 0.4.
+// A turn faster than this is logged (the gyro reads exactly 0 at rest), till it has been under it this
+// long.
+constexpr float Z_HOLD_TURN_DEG_PER_SEC = 1.0f;
+constexpr uint32_t Z_HOLD_TURN_CALM_MS = 2000;
+
+// The arm's heading since calibration off the shoulder's IMU, deg: its turn about the world's vertical
+// (the log's check on the hold - not used for it).
+float ArmShoulder::armHeadingDeg() {
+  const Quaternion b = base.load();
+  const Quaternion q = imu.quaternion.load();
+  if (!b.isValid() || !q.isValid()) {
+    return NAN;
+  }
+  const Quaternion d = q * b;  // q = d * q(calibration): the turn in the world's frame
+  return 2.0f * atan2f(d.k, d.real) * RAD_TO_DEG;
+}
+
+void ArmShoulder::zHoldOff() {
+  zTurnRef = NAN;
+  zHoldError = 0.0f;
+  zHoldSaturated = false;
+  zTurning = false;
+  shoulderZ.foldFrameOffset();
+}
+
+void ArmShoulder::zHoldTick() {
+  if (isnan(zTurnRef)) {
+    return;
+  }
+  const float turn = platform.getTurnDeg() - zTurnRef;
+  const float offset = shoulderZ.setFrameOffset(-turn);
+  zHoldError = offset + turn;
+  const bool saturated = fabsf(zHoldError) > 0.5f;
+  if (saturated != zHoldSaturated) {
+    zHoldSaturated = saturated;
+    if (saturated) {
+      LogQueue::Log("[ZHOLD] shoulder-z at its range end (command %.1f, servo %.1f): the arm turns with the "
+                    "platform from here\n", shoulderZ.getPhysicalAngle(), shoulderZ.getPhysicalAngle() + offset);
+    } else {
+      LogQueue::Log("[ZHOLD] shoulder-z back within its range (command %.1f, servo %.1f)\n",
+                    shoulderZ.getPhysicalAngle(), shoulderZ.getPhysicalAngle() + offset);
+    }
+  }
+  // Each turn of the platform logged, from its start to Z_HOLD_TURN_CALM_MS after it stops: how far the
+  // arm's heading moved meanwhile.
+  const absolute_time_t now = get_absolute_time();
+  const float rate = platform.getTurnRate();
+  const auto wrap = [](float deg) { return deg - 360.0f * roundf(deg / 360.0f); };
+  if (fabsf(rate) >= Z_HOLD_TURN_DEG_PER_SEC) {
+    if (!zTurning) {
+      zTurning = true;
+      zTurnStartAt = now;
+      zTurnFrom = turn;
+      zHeadingFrom = armHeadingDeg();
+      zTurnPeakRate = 0.0f;
+      zTurnFrames0 = platform.getGyroFrames();
+    }
+    zTurnCalmAt = now;
+    zTurnPeakRate = std::max(zTurnPeakRate, fabsf(rate));
+  } else if (zTurning && absolute_time_diff_us(zTurnCalmAt, now) >= (int64_t)Z_HOLD_TURN_CALM_MS * 1000) {
+    zTurning = false;
+    const float secs = std::max(absolute_time_diff_us(zTurnStartAt, now) / 1000000.0f, 0.001f);
+    LogQueue::Log("[ZHOLD] the platform turned %.1fdeg (peak %.0f deg/s, %.0f gyro frames/s): the arm's heading "
+                  "moved %.2fdeg, Z's servo offset %.1f%s\n", turn - zTurnFrom, zTurnPeakRate,
+                  (platform.getGyroFrames() - zTurnFrames0) / secs, wrap(armHeadingDeg() - zHeadingFrom), offset,
+                  saturated ? " (at its range end)" : "");
+  }
+  if (zTurning) {
+    static Periodic turningPrinter(pdMS_TO_TICKS(500));
+    turningPrinter.interval([&]() {
+      LogQueue::Log("[ZHOLD] turning: the platform %.1fdeg at %.1f deg/s, the arm's heading %.2fdeg off, Z's "
+                    "servo offset %.1f\n", turn - zTurnFrom, rate, wrap(armHeadingDeg() - zHeadingFrom), offset);
+    });
+  }
+}
+
 Vector3 ArmShoulder::trackTick() {
   Vector3 imuAngles = getIMUAngles();
   Vector3 physicalAngles = getPhysicalAngles(imuAngles);
@@ -307,6 +391,7 @@ Vector3 ArmShoulder::trackTick() {
   // estimate - confirmed live (2026-10-31): the arm turned ~20deg about Z while yawZ stayed at
   // 133+/-2.5, so closing the loop on it wound the command 135->177. Calibration's Z pass already
   // ran this way.
+  zHoldTick();
   shoulderZ.setIMUAngle(shoulderZ.getPhysicalAngle());
   shoulderY.tick();
   shoulderZ.tick();
@@ -320,6 +405,7 @@ Vector3 ArmShoulder::trackTick() {
 
 bool ArmShoulder::calibrateLoop() {
   LogQueue::Log("[DIAG] calibrateLoop: enter\n");
+  zHoldOff();  // calibrated in the servo's own frame, the heading's zero from there
   setArmCalibrated(false);
   updateStatuses();
   bool ok = calibrateYLoop(); // rough pass: lift off gravity's resting position, safe for Z to move next
@@ -368,6 +454,11 @@ bool ArmShoulder::calibrateLoop() {
 
   if (ok) {
     calibrationFusionAborts = 0;
+    // The heading the arm holds from here: as calibrated (shoulder-z home, the platform as it is now).
+    zTurnRef = platform.getTurnDeg();
+    zHoldError = 0.0f;
+    zHoldSaturated = false;
+    zTurning = false;
   }
   setArmCalibrated(ok);
   updateStatuses();
@@ -382,7 +473,8 @@ void ArmShoulder::onIMUReset() {
 
 int ArmShoulder::updateStatuses() {
   setUseIMUStatus(useIMUMode.load());
-  setHomeAngles(shoulderYHomeAngle, shoulderZ.getPhysicalAngle());
+  // Z's as the arm's heading (see zHoldTick()) - the host's and the wrist's shoulder-z.
+  setHomeAngles(shoulderYHomeAngle, shoulderZ.getPhysicalAngle() + zHoldError);
   return ArmPart::updateStatuses();
 }
 
@@ -718,6 +810,9 @@ void ArmShoulder::busReceiveCallback(can2040_msg frame) {
     // 3 s later for a 40deg turn in 3000 ms), and each step set the arm swaying sideways at ~1 Hz,
     // +-2deg at the wrist. Open-loop, so the plan's IMU offset is ~0 and it just shapes the command.
     if (!isnan(angleZ)) {
+      // The host's Z is the arm's heading (see zHoldTick()): the command is that less what the hold
+      // falls short by at the servo's range end, within the range the frame leaves.
+      angleZ = std::clamp(angleZ - zHoldError, shoulderZ.safeMinDegree, shoulderZ.safeMaxDegree);
       // The host's command wins over a kick (see zJitterTick()) and allows the kicks again.
       xSemaphoreTake(zCommandMutex, portMAX_DELAY);
       if (zKick != ZKick::None) {

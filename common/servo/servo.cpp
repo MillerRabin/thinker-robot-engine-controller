@@ -4,8 +4,9 @@
 Servo::Servo(const uint pin, Range degreeRange, const float homePosition,
              const float freq, const float lowPeriod, const float highPeriod, Range safeRange)
     : pin(pin), minDegree(degreeRange.from), maxDegree(degreeRange.to),
-      safeMinDegree(isnan(safeRange.from) ? degreeRange.from : std::clamp(safeRange.from, degreeRange.from, degreeRange.to)),
-      safeMaxDegree(isnan(safeRange.to) ? degreeRange.to : std::clamp(safeRange.to, degreeRange.from, degreeRange.to)),
+      rangeSafeMinDegree(isnan(safeRange.from) ? degreeRange.from : std::clamp(safeRange.from, degreeRange.from, degreeRange.to)),
+      rangeSafeMaxDegree(isnan(safeRange.to) ? degreeRange.to : std::clamp(safeRange.to, degreeRange.from, degreeRange.to)),
+      safeMinDegree(rangeSafeMinDegree), safeMaxDegree(rangeSafeMaxDegree),
       lowPeriod(lowPeriod), highPeriod(highPeriod), physicalAngle(homePosition),
       printer(pdMS_TO_TICKS(1000)) {
   gpio_set_function(pin, GPIO_FUNC_PWM);
@@ -908,10 +909,45 @@ void Servo::resetCorrection() {
 }
 
 void Servo::writePulse(float degree) {
-  degree = std::clamp(degree, safeMinDegree, safeMaxDegree);
+  degree = std::clamp(degree, safeMinDegree, safeMaxDegree) + frameOffset;
   uint16_t slices =
       lowSlices + (uint16_t)roundf((degree - minDegree) * pulseStep);
   pwm_set_chan_level(slice, channel, slices);
+}
+
+float Servo::setFrameOffset(float offset) {
+  if (isnan(offset)) {
+    return frameOffset;
+  }
+  if (!isnan(physicalAngle)) {
+    offset = std::clamp(offset, rangeSafeMinDegree - physicalAngle, rangeSafeMaxDegree - physicalAngle);
+  }
+  if (offset == frameOffset) {
+    return offset;
+  }
+  frameOffset = offset;
+  safeMinDegree = rangeSafeMinDegree - offset;
+  safeMaxDegree = rangeSafeMaxDegree - offset;
+  // Holding still, nothing else writes the pulse.
+  if (outputActive && !isnan(physicalAngle)) {
+    writePulse(physicalAngle + pulseOffset);
+  }
+  return offset;
+}
+
+void Servo::foldFrameOffset() {
+  if (frameOffset == 0.0f) {
+    return;
+  }
+  if (!isnan(physicalAngle)) {
+    physicalAngle += frameOffset;
+  }
+  if (!isnan(targetAngle)) {
+    targetAngle += frameOffset;
+  }
+  frameOffset = 0.0f;
+  safeMinDegree = rangeSafeMinDegree;
+  safeMaxDegree = rangeSafeMaxDegree;
 }
 
 void Servo::tick() {

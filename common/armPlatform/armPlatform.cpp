@@ -1,5 +1,7 @@
 
 #include "armPlatform.h"
+
+#include <algorithm>
 #include "../armPart/armPart.h"
 
 void ArmPlatform::dispatchMessage(can2040_msg frame) {
@@ -11,8 +13,34 @@ void ArmPlatform::dispatchMessage(can2040_msg frame) {
   }
   if (frame.id == CAN_PLATFORM_GYROSCOPE) {
     imu.gyroscope.deserialize(frame.data);
+    // The host forwards its Witmotion's gyro as it reads it: int16, 2000 deg/s full scale (the
+    // deserialize above keeps the raw unsigned bits). Zero at rest (the sensor's own still detector).
+    // The rate about the vertical: the gyro along world up in the platform's frame, off its quaternion
+    // - whose tilt is good but not its heading (the magnetometer, near the motors: a 55deg turn read
+    // 37 and crept back to 32). Measured live (2026-11-29, turned by hand 55 and 90deg, back each time,
+    // 13-75 deg/s): integrated so, 54.8 and 89.9 against the shoulder's IMU's 54.7 and 90.1; the gyro's
+    // own z alone 54.4 and 89.4 (the sensor sits 6.5deg tilted).
+    const float scale = 2000.0f / 32768.0f;
+    const float gx = (int16_t)(frame.data[1] << 8 | frame.data[0]) * scale;
+    const float gy = (int16_t)(frame.data[3] << 8 | frame.data[2]) * scale;
+    const float gz = (int16_t)(frame.data[5] << 8 | frame.data[4]) * scale;
+    Vector3 up = {0.0f, 0.0f, 1.0f};
+    const Quaternion q = imu.quaternion.load();
+    if (imu.quaternion.isFresh() && q.isValid()) {
+      up = q.getGravityVector();
+    }
+    const float rate = gx * up.x + gy * up.y + gz * up.z;
+    const uint64_t nowUs = time_us_64();
+    if (gyroAtUs != 0) {
+      // A gap (a stalled bus) isn't bridged by the last rate for longer than this.
+      const float dtSec = std::min((nowUs - gyroAtUs) / 1000000.0f, 0.1f);
+      turnDeg = turnDeg + 0.5f * (rate + turnRateDeg) * dtSec;
+    }
+    gyroAtUs = nowUs;
+    turnRateDeg = rate;
+    gyroFrames = gyroFrames + 1;
     updateTime();
-  }    
+  }
   if (frame.id == CAN_PLATFORM_ACCELEROMETER) {
     imu.accelerometer.deserialize(frame.data);
     updateTime();

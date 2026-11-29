@@ -75,6 +75,22 @@ private:
   absolute_time_t zBuzzAt = 0;  // the last window past the threshold
   SemaphoreHandle_t zCommandMutex = NULL;
   void zJitterTick();
+  // Shoulder-z holds the arm's heading as the platform turns (see zHoldTick()): the platform's turn at
+  // calibration (NAN: no hold); how far the hold falls short at the servo's range end - the arm's
+  // heading is Z's command plus it; the turn being logged.
+  float zTurnRef = NAN;
+  volatile float zHoldError = 0.0f;
+  bool zHoldSaturated = false;
+  bool zTurning = false;
+  absolute_time_t zTurnStartAt = 0;
+  absolute_time_t zTurnCalmAt = 0;
+  float zTurnFrom = NAN;
+  float zHeadingFrom = NAN;
+  float zTurnPeakRate = 0.0f;
+  uint32_t zTurnFrames0 = 0;
+  void zHoldTick();
+  void zHoldOff();
+  float armHeadingDeg();
   void monitorShake(const Quaternion &q);
   // Shoulder Y's pitch rate for the active damping, and its [DAMP] log line.
   RateEstimator pitchRate{DAMPING_RATE_TAU_SEC};
