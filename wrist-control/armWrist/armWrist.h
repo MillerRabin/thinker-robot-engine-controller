@@ -41,6 +41,7 @@ private:
   DampingMonitor dampingMonitor{"wrist y"};
   // The elbow's planned speed while it streams, off its waypoints on the bus.
   PlannedSpeed elbowPlan;
+  PlannedSpeed basePlan;  // shoulder-z's, see BASE_TURN_HOLD_MS
   // Only for the arm's turn about the vertical, see armYaw().
   RemoteShoulder shoulder;
   float lastArmYaw = 0.0f;

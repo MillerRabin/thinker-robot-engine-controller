@@ -391,6 +391,7 @@ Vector3 ArmElbow::trackTick() {
     elbowY.allowDither();
     // The forearm rides on the shoulder: while the shoulder streams, turn against its planned speed.
     elbowY.setParentPlannedSpeed(shoulderPlan.speed());
+    elbowY.setBaseTurnRate(basePlan.speed());
     if (!isnan(rate) && fabsf(rate) > DAMPING_TRACE_RATE_DEG_PER_SEC && elbowY.isTraceIdle()) {
       elbowY.requestTrace();
     }
@@ -405,6 +406,7 @@ Vector3 ArmElbow::trackTick() {
   dampingMonitor.update(rate, elbowY.getDampingOffset());
   setStreamWaiting(elbowY.isStreamWaiting());
   setSettling(elbowY.isStreamSettling());
+  setBlocked(elbowY.isBlocked());
   publishSettleSpeed(elbowY.getStreamSettleSpeed());
   updateStatuses();
   return physicalAngles;
@@ -489,6 +491,9 @@ ArmElbow::ArmElbow(const uint memsSCKPin, const uint memsMISOPin,
   // up at the end (it lags ~2deg braking, the elbow's correction holds the forearm against that, then
   // the shoulder comes up). The elbow's and the wrist's settles over a cycle 8.6-9.6deg against 11.
   elbowY.setVelocityLead(0.12f);
+  // Blocked (see BLOCK_DETECT_MS): above its unblocked error peaks of 2026-11-27 (p98 7.1, max 10.0,
+  // 7.9 standing still at a start).
+  elbowY.setBlockDetect(9.0f, 15.0f, 5.0f);
   // The lift lead out as the load turns over (STREAM_LEAD_CROSS_LOAD): measured live (2026-11-27, host
   // moves vertical -> park -> down (6 s) -> park (6 s) -> vertical, the lift lead held at 4, 0 six
   // times, 0.2 and 0.4 twice each): down -> park the elbow ended 0.5-0.6deg short against 2.2-2.9 and
@@ -565,15 +570,20 @@ void ArmElbow::busReceiveCallback(can2040_msg frame) {
     if ((uint16_t)load != PARAMETER_IS_NAN) {
       elbowY.setGravityLoad(load / 1000.0f);
     }
+    const uint16_t flags = (frame.data32[1] >> 16) & 0xFFFF;  // PARAMETER_IS_NAN: an older host
+    const bool retreat = flags != PARAMETER_IS_NAN && (flags & GRAVITY_FLAG_RETREAT) != 0;
+    elbowY.setStreamRetreat(retreat);
     return;
   }
 
   // The shoulder's waypoints, for the planned speed the elbow turns against while both stream.
   if (frame.id == CAN_SHOULDER_SET_YZ_DEGREE) {
     uint16_t angleYS = frame.data32[0] & 0xFFFF;
+    uint16_t angleZS = (frame.data32[0] >> 16) & 0xFFFF;
     uint16_t timeMS = frame.data32[1] & 0xFFFF;
     shoulderPlan.waypoint(angleYS == PARAMETER_IS_NAN ? NAN : angleYS / 10.0f,
                           timeMS == PARAMETER_IS_NAN ? 0 : timeMS);
+    basePlan.waypoint(angleZS == PARAMETER_IS_NAN ? NAN : angleZS / 10.0f, timeMS == PARAMETER_IS_NAN ? 0 : timeMS);
   }
 
   if (frame.id == CAN_ELBOW_SET_Y_DEGREE) {

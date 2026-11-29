@@ -143,9 +143,86 @@ bool Servo::setTargetAngle(const float angle, uint16_t newTimeMS,
   return true;
 }
 
+// A stream's start: its setpoint on angle (the first waypoint), the gap from the link fading out
+// (STREAM_ENTRY_SEC), everything it gathers along the way at zero. streamTo() on the first waypoint,
+// retreatTick() on the back-off's.
+void Servo::beginStream(float angle, uint16_t newTimeMS) {
+  // The setpoint starts on the first waypoint; the gap from the link fades out (STREAM_ENTRY_SEC).
+  streamSetpoint = angle;
+  streamEntryOffset = imuAngle - angle;
+  streamEntry = streamEntryOffset;
+  streamEntrySec = std::max(entrySec, 1.5f * fabsf(streamEntryOffset) / STREAM_ENTRY_MAX_SPEED_DEG_PER_SEC);
+  streamStartedAt = get_absolute_time();
+  streamErrorLP = 0.0f;
+  streamStartIMU = imuAngle;
+  streamPeakSpeed = 0.0f;
+  streamSpeedLP = 0.0f;
+  streamEndWeight = 0.0f;
+  streamEndWeightLP = 0.0f;
+  streamShift = 0.0f;
+  streamCorrection = 0.0f;
+  streamCorrectionCapped = false;
+  streamCorrectionPeak = 0.0f;
+  streamErrorPeak = 0.0f;
+  streamPausedSec = 0.0f;
+  streamBaseTurnSec = 0.0f;
+  streamBlockedSec = 0.0f;
+  streamPlanSpeedLP = 0.0f;
+  blocked = false;
+  streamPausedFusionMax = 0.0f;
+  streamLeadDir = 0;
+  streamLeadFrom = angle;
+  streamLeadTarget = 0.0f;
+  streamLead = 0.0f;
+  streamLeadMissing = NAN;
+  streamLeadAhead = 0.0f;
+  streamLeadSpeedLP = 0.0f;
+  streamLeadScale = 0.0f;
+  streamLeadScaleBroke = 1.0f;
+  streamLeadScalePeak = 0.0f;
+  streamLeadCross = 1.0f;
+  streamLeadCrossBroke = 1.0f;
+  streamLeadCrossMin = 1.0f;
+  streamLeadEnding = 1.0f;
+  streamLeadLoad = 1.0f;
+  streamLeadLift = true;
+  // The load the stream starts under: the host's CAN send loop goes by id, so a waypoint's load
+  // (CAN_GRAVITY_LOADS) comes right after it - the first one after this (see streamTick()). One just
+  // before it counts too (a moment ago: the pose the arm is in).
+  streamSagLoad0 = NAN;
+  if (!isnan(gravityLoad) && absolute_time_diff_us(gravityLoadAt, streamStartedAt) < (int64_t)STREAM_SAG_LOAD_START_MS * 1000) {
+    streamSagLoad0 = std::clamp(gravityLoad, -STREAM_LEAD_LOAD_MAX, STREAM_LEAD_LOAD_MAX);
+  }
+  streamSagLoadLP = streamSagLoad0;
+  streamSag = 0.0f;
+  streamOwnSpeedLP = 0.0f;
+  streamVelLead = 0.0f;
+  streamActive = true;
+  // Each stream's start is traced, whatever its first step: its waypoints move the target by far
+  // less than traceMinMoveDeg each, so setTargetAngle() never would.
+  if (trace != nullptr && traceState == TraceState::Idle) {
+    traceFrom = imuAngle;
+    traceTo = angle;
+    traceTimeMS = newTimeMS;
+    traceRequested = true;
+  }
+}
+
 bool Servo::streamTo(const float angle, uint16_t newTimeMS, float newDeadZone) {
   if (isnan(angle) || angle < safeMinDegree || angle > safeMaxDegree) {
     return false;
+  }
+  // Blocked, it holds where it let go for the rest of the move: the plan's next waypoint (~40-100 ms on)
+  // started a new stream, which pushed on and cleared the block before the host heard of it - measured
+  // live (2026-11-29): the elbow, held 6deg short in the last second of a park, let go and pushed on to
+  // the end, the host never stopped. A waypoint STREAM_END_MS after the last is a new move; the host's
+  // back-off (setStreamRetreat()) is let through.
+  const absolute_time_t now = get_absolute_time();
+  const bool sameMove = streamWaypointAt != 0 &&
+                        absolute_time_diff_us(streamWaypointAt, now) < (int64_t)STREAM_END_MS * 1000;
+  streamWaypointAt = now;
+  if (blocked && !streamActive && sameMove && !streamRetreatAsked) {
+    return true;
   }
   if (!streamActive || isnan(imuAngle) || isnan(physicalAngle)) {
     if (!setTargetAngle(angle, newTimeMS, newDeadZone)) {
@@ -154,61 +231,7 @@ bool Servo::streamTo(const float angle, uint16_t newTimeMS, float newDeadZone) {
     if (isnan(imuAngle) || isnan(physicalAngle)) {
       return true; // nothing to stream from yet - a plain target
     }
-    // The setpoint starts on the first waypoint; the gap from the link fades out (STREAM_ENTRY_SEC).
-    streamSetpoint = angle;
-    streamEntryOffset = imuAngle - angle;
-    streamEntry = streamEntryOffset;
-    streamEntrySec = std::max(entrySec, 1.5f * fabsf(streamEntryOffset) / STREAM_ENTRY_MAX_SPEED_DEG_PER_SEC);
-    streamStartedAt = get_absolute_time();
-    streamErrorLP = 0.0f;
-    streamStartIMU = imuAngle;
-    streamPeakSpeed = 0.0f;
-    streamSpeedLP = 0.0f;
-    streamEndWeight = 0.0f;
-    streamEndWeightLP = 0.0f;
-    streamShift = 0.0f;
-    streamCorrection = 0.0f;
-    streamCorrectionCapped = false;
-    streamCorrectionPeak = 0.0f;
-    streamErrorPeak = 0.0f;
-    streamPausedSec = 0.0f;
-    streamPausedFusionMax = 0.0f;
-    streamLeadDir = 0;
-    streamLeadFrom = angle;
-    streamLeadTarget = 0.0f;
-    streamLead = 0.0f;
-    streamLeadMissing = NAN;
-    streamLeadAhead = 0.0f;
-    streamLeadSpeedLP = 0.0f;
-    streamLeadScale = 0.0f;
-    streamLeadScaleBroke = 1.0f;
-    streamLeadScalePeak = 0.0f;
-    streamLeadCross = 1.0f;
-    streamLeadCrossBroke = 1.0f;
-    streamLeadCrossMin = 1.0f;
-    streamLeadEnding = 1.0f;
-    streamLeadLoad = 1.0f;
-    streamLeadLift = true;
-    // The load the stream starts under: the host's CAN send loop goes by id, so a waypoint's load
-    // (CAN_GRAVITY_LOADS) comes right after it - the first one after this (see streamTick()). One just
-    // before it counts too (a moment ago: the pose the arm is in).
-    streamSagLoad0 = NAN;
-    if (!isnan(gravityLoad) && absolute_time_diff_us(gravityLoadAt, streamStartedAt) < (int64_t)STREAM_SAG_LOAD_START_MS * 1000) {
-      streamSagLoad0 = std::clamp(gravityLoad, -STREAM_LEAD_LOAD_MAX, STREAM_LEAD_LOAD_MAX);
-    }
-    streamSagLoadLP = streamSagLoad0;
-    streamSag = 0.0f;
-    streamOwnSpeedLP = 0.0f;
-    streamVelLead = 0.0f;
-    streamActive = true;
-    // Each stream's start is traced, whatever its first step: its waypoints move the target by far
-    // less than traceMinMoveDeg each, so setTargetAngle() never would.
-    if (trace != nullptr && traceState == TraceState::Idle) {
-      traceFrom = imuAngle;
-      traceTo = angle;
-      traceTimeMS = newTimeMS;
-      traceRequested = true;
-    }
+    beginStream(angle, newTimeMS);
   } else {
     targetAngle = angle;
     setDeadZone(newDeadZone);
@@ -257,6 +280,10 @@ bool Servo::streamTick(absolute_time_t now, int64_t dtUs) {
       if (streamPausedSec > 0.0f) {
         LogQueue::Log("Servo pin=%u stream correction was paused %lu ms: the IMU up to %.1fdeg off its "
                       "accelerometer\n", pin, (unsigned long)(streamPausedSec * 1000.0f), streamPausedFusionMax);
+      }
+      if (streamBaseTurnSec > 0.0f) {
+        LogQueue::Log("Servo pin=%u stream correction held %lu ms while the base turned\n", pin,
+                      (unsigned long)(streamBaseTurnSec * 1000.0f));
       }
       if (streamLeadDir != 0) {
         const int side = streamLeadLift ? 0 : 1;
@@ -325,7 +352,7 @@ bool Servo::streamTick(absolute_time_t now, int64_t dtUs) {
   const float setpoint = streamSetpoint + streamEntry;
   // The break-away lead (see STREAM_LEAD_*): the command goes this much further the stream's way.
   float leadSpeed = 0.0f;
-  if (leadEnabled && dtSec > 0.0f) {
+  if (leadEnabled && !streamRetreat && dtSec > 0.0f) {
     // The plan's own speed, not the entry's (see STREAM_LEAD_FULL_SPEED_DEG_PER_SEC).
     streamLeadSpeedLP += (fabsf(streamLinkSpeed - entrySpeed) - streamLeadSpeedLP) *
                          std::min(dtSec / STREAM_LEAD_SPEED_TAU_SEC, 1.0f);
@@ -413,13 +440,38 @@ bool Servo::streamTick(absolute_time_t now, int64_t dtUs) {
   if (fabsf(streamError) > fabsf(streamErrorPeak)) {
     streamErrorPeak = streamError;
   }
+  // Blocked (see BLOCK_DETECT_MS): stalled behind a moving plan, pushed off the setpoint, or short of it
+  // at the end (BLOCK_SHORT_MAX_RATE_DEG_PER_SEC).
+  if (blockLagDeg > 0.0f || blockErrorDeg > 0.0f || blockPushDeg > 0.0f) {
+    // The plan's speed low-passed: between two waypoints the setpoint can reach the first before the
+    // second comes, and its speed reads 0 for a tick or two - measured live (2026-11-27, the forearm
+    // held by hand), the elbow's stall check kept restarting on it and only "pushed" caught it, later.
+    streamPlanSpeedLP += (streamLinkSpeed - streamPlanSpeedLP) * std::min(dtSec / BLOCK_PLAN_SPEED_TAU_SEC, 1.0f);
+    const float planSpeed = streamPlanSpeedLP;
+    const bool planMoving = fabsf(planSpeed) >= BLOCK_MIN_PLAN_SPEED_DEG_PER_SEC;
+    const float lag = planMoving ? streamError * (planSpeed > 0.0f ? 1.0f : -1.0f) : 0.0f;
+    const bool stalled = blockLagDeg > 0.0f && planMoving && lag > blockLagDeg && !isnan(linkRate) &&
+                         fabsf(linkRate) < BLOCK_STALL_SHARE * fabsf(planSpeed);
+    const bool pushed = blockErrorDeg > 0.0f && fabsf(streamError) > blockErrorDeg;
+    const float travel = streamTarget - streamStartIMU;
+    const bool ending = !planMoving || absolute_time_diff_us(now, streamReachAt) <= 0;
+    const bool shortOf = blockPushDeg > 0.0f && ending && fabsf(travel) >= BLOCK_PUSH_BREAK_DEG &&
+                         fabsf(imuAngle - streamStartIMU) >= BLOCK_PUSH_BREAK_DEG &&
+                         streamError * (travel > 0.0f ? 1.0f : -1.0f) > blockPushDeg && !isnan(linkRate) &&
+                         fabsf(linkRate) < BLOCK_SHORT_MAX_RATE_DEG_PER_SEC;
+    streamBlockedSec = (stalled || pushed || shortOf) ? streamBlockedSec + dtSec : 0.0f;
+    if (streamBlockedSec >= BLOCK_DETECT_MS / 1000.0f) {
+      declareBlocked(stalled ? "stalled" : pushed ? "pushed" : "short of the target", streamError, planSpeed);
+      return false;
+    }
+  }
   streamErrorLP += (streamError - streamErrorLP) * std::min(dtSec / streamErrorTauSec, 1.0f);
   float correctionSpeed = streamGain * streamErrorLP;
   // A joint the plan doesn't move holds its command (see setStreamCorrectWhenStill()), and so does
   // every joint once its setpoint has arrived (see above).
   if ((!streamCorrectWhenStill && fabsf(setpoint - streamStartIMU) < STREAM_STILL_DEG) ||
-      absolute_time_diff_us(now, streamReachAt) <= 0) {
-    correctionSpeed = 0.0f;
+      absolute_time_diff_us(now, streamReachAt) <= 0 || streamRetreat) {
+    correctionSpeed = 0.0f;  // and none backing off (see setStreamRetreat())
   }
   // Not while the IMU disagrees with its own accelerometer (see STREAM_FUSION_GATE_DEG).
   if (fusionErrorDeg > fusionGateDeg) {
@@ -430,6 +482,16 @@ bool Servo::streamTick(absolute_time_t now, int64_t dtUs) {
     correctionSpeed = 0.0f;
     streamPausedSec += std::max(dtSec, 0.001f);
     streamPausedFusionMax = std::max(streamPausedFusionMax, fusionErrorDeg);
+  }
+  // Nor while the base turns, and just after (see BASE_TURN_HOLD_MS).
+  if (baseTurnGate > 0.0f) {
+    if (fabsf(baseTurnRate) > baseTurnGate) {
+      baseTurnAt = now;
+    }
+    if (baseTurnAt != 0 && absolute_time_diff_us(baseTurnAt, now) < (int64_t)BASE_TURN_HOLD_MS * 1000) {
+      correctionSpeed = 0.0f;
+      streamBaseTurnSec += std::max(dtSec, 0.001f);
+    }
   }
   // Bounded: measured live (2026-11-10), the shoulder's BNO came up turning about the wrong axis
   // (see LocalBNO::fusionDiverged()) and read a 5.7deg tilt as ~4; chasing it the correction drove the
@@ -442,6 +504,15 @@ bool Servo::streamTick(absolute_time_t now, int64_t dtUs) {
       streamCorrectionCapped = true;
       LogQueue::Log("Servo pin=%u stream correction capped at %.1f: IMU %.2f, setpoint %.2f\n", pin, bound,
                     imuAngle, setpoint);
+      // Pushed that far without getting there: blocked (see BLOCK_DETECT_MS) - or its IMU wrong, which
+      // is no reason to go on either. Not with the link catching up (see BLOCK_PUSH_BREAK_DEG): a hand
+      // let go of it, and pushTick() still sees it if it stops again.
+      const bool catchingUp = !isnan(linkRate) && linkRate * streamError > 0.0f &&
+                              fabsf(linkRate) >= BLOCK_PUSH_STILL_DEG_PER_SEC;
+      if ((blockLagDeg > 0.0f || blockErrorDeg > 0.0f || blockPushDeg > 0.0f) && !catchingUp) {
+        declareBlocked("correction capped", streamError, streamLinkSpeed);
+        return false;
+      }
     }
   }
   streamCorrection += correctionSpeed * dtSec;
@@ -465,7 +536,7 @@ bool Servo::streamTick(absolute_time_t now, int64_t dtUs) {
   }
   // The velocity lead (see STREAM_VELOCITY_LEAD_TAU_SEC).
   float velSpeed = 0.0f;
-  if (velocityLeadSec > 0.0f && dtSec > 0.0f) {
+  if (velocityLeadSec > 0.0f && !streamRetreat && dtSec > 0.0f) {
     streamOwnSpeedLP += (streamLinkSpeed - parentPlannedSpeed - streamOwnSpeedLP) *
                         std::min(dtSec / STREAM_VELOCITY_LEAD_TAU_SEC, 1.0f);
     const float lead = velocityLeadSec * streamOwnSpeedLP;
@@ -556,6 +627,14 @@ bool Servo::streamWaitTick(absolute_time_t now, int64_t dtUs) {
 }
 
 void Servo::streamSettle(absolute_time_t now, float error) {
+  // A back-off from a block (see setStreamRetreat()) that ended further back than asked stays there:
+  // its settle would take it back toward what blocked it - measured live (2026-11-28), the wrist's
+  // settled 11.2deg back that way over 5 s. Held where it is, so the hold doesn't either.
+  if (streamRetreat && streamRetreatDir != 0 && !isnan(error) && error * streamRetreatDir < 0.0f) {
+    LogQueue::Log("Servo pin=%u retreat end: %.2fdeg further back than asked - staying there\n", pin, fabsf(error));
+    setTargetAngle(imuAngle, 500, deadZone);
+    return;
+  }
   // What's left, the command takes out in one minimum-jerk move (dithered, see ditherTick()).
   // Measured live (2026-11-11): left to the hold's slow correction it went in steps - the servo
   // sticks at ~1deg/s - and wrist Z jumped 1.3deg after seconds of creeping (the user: "make the
@@ -692,6 +771,18 @@ float Servo::tune(uint8_t param, bool set, float value) {
     if (!leadEnabled) return NAN;
     if (apply) leadArriveDeg = clampTo(0.0f, 10.0f);
     return leadArriveDeg;
+  case TUNE_BASE_TURN_GATE:
+    if (apply) baseTurnGate = clampTo(0.0f, 60.0f);
+    return baseTurnGate;
+  case TUNE_BLOCK_LAG:
+    if (apply) blockLagDeg = clampTo(0.0f, 45.0f);
+    return blockLagDeg;
+  case TUNE_BLOCK_ERROR:
+    if (apply) blockErrorDeg = clampTo(0.0f, 60.0f);
+    return blockErrorDeg;
+  case TUNE_BLOCK_PUSH:
+    if (apply) blockPushDeg = clampTo(0.0f, 30.0f);
+    return blockPushDeg;
   default:
     return NAN;
   }
@@ -745,6 +836,13 @@ bool Servo::planTick(absolute_time_t now, int64_t dtUs) {
     appliedSpeedDegPerSec = 0.0f;
     physicalAngle = planEnd;
     setDegreeDirect(physicalAngle);
+    // A stream's settle over with the link still that short (see BLOCK_SHORT_MAX_RATE_DEG_PER_SEC).
+    const float left = targetAngle - imuAngle;
+    if (streamSettlePlan && blockPushDeg > 0.0f && !blocked && fabsf(left) > blockPushDeg && !isnan(linkRate) &&
+        fabsf(linkRate) < BLOCK_SHORT_MAX_RATE_DEG_PER_SEC) {
+      declareBlocked("short after the settle", left, 0.0f);
+      return true;
+    }
     if (planSettleMaxUs > 0) {
       planSettling = true;
       planEndedAt = now;
@@ -817,9 +915,99 @@ void Servo::writePulse(float degree) {
 }
 
 void Servo::tick() {
+  retreatTick();
+  const float before = physicalAngle;
   tickCommand();
+  pushTick(before);
   ditherTick();
   applyDamping();
+}
+
+// See BLOCK_PUSH_STILL_DEG_PER_SEC: once a stream's setpoint has arrived, and in the calm, the settle
+// and the hold after it, the command pushed toward the goal while the link stood still. Not while the
+// setpoint travels: measured live (2026-11-28, 16 unblocked moves), counted there it tripped the elbow
+// passing over the top on the way down from park - 4.4deg behind at 1.4deg/s while its link crossed the
+// backlash as the load turned over; the hand it was meant for gives and is caught as short of the
+// target (see BLOCK_SHORT_MAX_RATE_DEG_PER_SEC).
+void Servo::pushTick(float before) {
+  const bool moving = streamActive && absolute_time_diff_us(get_absolute_time(), streamReachAt) > 0;
+  if (blockPushDeg <= 0.0f || blocked || moving || isnan(before) || isnan(physicalAngle) || isnan(imuAngle) ||
+      isnan(linkRate)) {
+    pushedDeg = 0.0f;
+    return;
+  }
+  const float goal = streamActive ? streamTarget : targetAngle;
+  if (isnan(goal)) {
+    pushedDeg = 0.0f;
+    return;
+  }
+  const float error = goal - imuAngle;
+  if (fabsf(error) < 0.5f * blockPushDeg ||
+      (fabsf(linkRate) >= BLOCK_PUSH_STILL_DEG_PER_SEC && linkRate * error > 0.0f)) {
+    pushedDeg = 0.0f;  // there, or on its way
+    return;
+  }
+  const float step = physicalAngle - before;
+  if (step * error > 0.0f && fabsf(linkRate) < BLOCK_PUSH_STILL_DEG_PER_SEC) {
+    pushedDeg += fabsf(step);
+  }
+  if (pushedDeg >= blockPushDeg) {
+    declareBlocked("pushing", error, 0.0f);
+  }
+}
+
+// See setStreamRetreat().
+void Servo::retreatTick() {
+  const bool asked = streamRetreatAsked;
+  if (asked == streamRetreat) {
+    return;
+  }
+  streamRetreat = asked;
+  if (!asked) {
+    streamRetreatDir = 0;  // a move again
+    return;
+  }
+  if (!streamActive || isnan(imuAngle) || isnan(physicalAngle)) {
+    return;  // a new stream starts as one (streamTo())
+  }
+  // Not where a block already set it: the blocked joint's back-off is a stream of its own by now, and
+  // its way is the back-off's.
+  if (streamRetreatDir == 0) {
+    streamRetreatDir = streamTarget > streamStartIMU ? -1 : streamTarget < streamStartIMU ? 1 : 0;
+  }
+  const float lag = streamSetpoint + streamEntry + streamShift - imuAngle;
+  const float lead = streamLeadDir * streamLead;
+  const float pushed = lag + streamCorrection + lead + streamVelLead;
+  LogQueue::Log("Servo pin=%u retreat: letting go of %.1fdeg (lag %.1f, correction %.1f, lead %.1f, velocity "
+                "lead %.1f)\n", pin, pushed, lag, streamCorrection, lead, streamVelLead);
+  physicalAngle = std::clamp(physicalAngle - pushed, safeMinDegree, safeMaxDegree);
+  setDegreeDirect(physicalAngle);
+  // From where the link is, held there until the back-off's first waypoint (the host's, from where the
+  // arm is). Started from the setpoint instead, the entry gap took the lag let go of back into the
+  // command - measured live (2026-11-28): the wrist, held 13.1deg behind, let go of 25.7deg and its
+  // first waypoint then stepped the setpoint back by the lag again: the link sprang 14deg back.
+  beginStream(imuAngle, 0);
+  streamTarget = imuAngle;
+  streamSpeed = 0.0f;
+  streamReachAt = get_absolute_time();
+}
+
+void Servo::declareBlocked(const char *why, float error, float planSpeed) {
+  // Stop pushing: the command back by what the link is off - in a stream by all it pushed with, the
+  // correction and the leads too (see BLOCK_SHORT_MAX_RATE_DEG_PER_SEC) - and hold the link there.
+  const float pushed = streamActive ? (streamSetpoint + streamEntry + streamShift - imuAngle) + streamCorrection +
+                                          streamLeadDir * streamLead + streamVelLead
+                                    : error;
+  // The last stream's way, in it or after: a back-off goes against it (see streamSettle()).
+  streamRetreatDir = streamTarget > streamStartIMU ? -1 : streamTarget < streamStartIMU ? 1 : 0;
+  LogQueue::Log("Servo pin=%u BLOCKED (%s): %.1fdeg off, the link at %.1f deg/s against the plan's %.1f - "
+                "letting go of %.1fdeg, holding where it is\n", pin, why, error, isnan(linkRate) ? 0.0f : linkRate,
+                planSpeed, pushed);
+  physicalAngle = std::clamp(physicalAngle - pushed, safeMinDegree, safeMaxDegree);
+  setDegreeDirect(physicalAngle);
+  setTargetAngle(imuAngle, 500, deadZone);
+  blocked = true;
+  pushedDeg = 0.0f;
 }
 
 void Servo::ditherTick() {

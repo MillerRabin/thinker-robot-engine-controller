@@ -196,6 +196,25 @@ private:
   // The correction paused this stream while the IMU disagreed with its accelerometer (see
   // STREAM_FUSION_GATE_DEG): for how long, and how far off it got.
   float streamPausedSec = 0.0f;
+  float streamBaseTurnSec = 0.0f;     // the correction held for the base's turn (see setBaseTurnGate())
+  float baseTurnRate = 0.0f;
+  float baseTurnGate = 0.0f;          // TUNE_BASE_TURN_GATE
+  absolute_time_t baseTurnAt = 0;     // the last tick the base turned faster than baseTurnGate
+  float blockLagDeg = 0.0f;           // TUNE_BLOCK_LAG, see setBlockDetect()
+  float blockErrorDeg = 0.0f;         // TUNE_BLOCK_ERROR
+  float blockPushDeg = 0.0f;          // TUNE_BLOCK_PUSH
+  float pushedDeg = 0.0f;             // the command pushed toward the goal with the link still, so far
+  float streamBlockedSec = 0.0f;      // how long this stream has looked blocked in a row
+  float streamPlanSpeedLP = 0.0f;     // deg/s, the plan's speed for the block check
+  bool blocked = false;
+  absolute_time_t streamWaypointAt = 0;  // the last waypoint (streamTo()): a blocked joint's move goes on
+  // This stream is the host's back-off from a block (see setStreamRetreat()); asked by the CAN handler,
+  // taken up in tick().
+  bool streamRetreat = false;
+  volatile bool streamRetreatAsked = false;
+  // The way back from what blocked it: against the travel of the stream it was stopped or let go in
+  // (+-1; 0: not known) - a retreat's settle never goes the other way (see streamSettle()).
+  int8_t streamRetreatDir = 0;
   float streamPausedFusionMax = 0.0f;
   bool streamCorrectWhenStill = true; // see setStreamCorrectWhenStill()
   // Break-away lead (see setBreakawayLead(), STREAM_LEAD_*): learned [0] lifting, [1] lowering, at the
@@ -543,6 +562,22 @@ public:
   // Keep the lead till the link is within deg of the stream's target, and out on a smoothstep over
   // that last stretch - instead of out as the plan brakes (see STREAM_LEAD_KINETIC). 0: off.
   void setLeadArrive(float deg) { leadArriveDeg = deg; }
+  // The base's (shoulder-z's) planned turn rate, deg/s, off its waypoints - every tick.
+  void setBaseTurnRate(float degPerSec) { baseTurnRate = degPerSec; }
+  // Hold the stream correction while the base turns faster than this, and BASE_TURN_HOLD_MS after.
+  // 0: off.
+  void setBaseTurnGate(float degPerSec) { baseTurnGate = degPerSec; }
+  // Stop a stream as blocked (see BLOCK_DETECT_MS): lagging the moving plan by over lagDeg with the
+  // link nearly still, or off the setpoint by over errorDeg. 0: that check off.
+  // And after the setpoint has arrived, or holding, the command pushed toward the goal by over pushDeg
+  // with the link standing still (see BLOCK_PUSH_STILL_DEG_PER_SEC).
+  void setBlockDetect(float lagDeg, float errorDeg, float pushDeg) {
+    blockLagDeg = lagDeg;
+    blockErrorDeg = errorDeg;
+    blockPushDeg = pushDeg;
+  }
+  // Its last stream stopped as blocked - until the next stream starts.
+  bool isBlocked() const { return blocked; }
   // The gravity torque on this joint now, from the host (CAN_GRAVITY_LOADS): a share of its reference
   // load, positive pulling it toward growing commands. A stream against it lifts, with it lowers, and
   // takes that lead times |load| (see ELBOW_LEAD_LIFT_DEG).
@@ -550,7 +585,20 @@ public:
     gravityLoad = load;
     gravityLoadAt = get_absolute_time();
   }
+  // The host's back-off from a block (GRAVITY_FLAG_RETREAT, with each waypoint's load): from its first
+  // waypoint the command lets go of what pushed - the lag behind the setpoint, the correction, the
+  // leads - the stream starts over from where the link is, and runs with no correction and no leads.
+  // Measured live (2026-11-28, the retreat as the same stream): the shoulder reversed with its
+  // break-away lead still in (4.5deg the old way, let go of on the way back), its correction wound up
+  // to -7.7 behind the backlash as it turned, the command ended ~12deg under the link - friction held
+  // it near balance at park until the settle, then the shoulder fell 8deg, the elbow 13 and the wrist 21
+  // with it, the tip 8 cm down, and the settles took 9 s to bring it back.
+  void setStreamRetreat(bool on) { streamRetreatAsked = on; }
   void tick();
+  void pushTick(float before);
+  void declareBlocked(const char *why, float error, float planSpeed);
+  void beginStream(float angle, uint16_t newTimeMS);
+  void retreatTick();
 
   void stop() {
     targetAngle = NAN;

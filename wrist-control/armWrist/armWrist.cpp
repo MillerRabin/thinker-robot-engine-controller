@@ -320,6 +320,7 @@ Vector3 ArmWrist::trackTick() {
     // Y rides on the forearm: while the elbow streams, turn against its planned speed. Z has no parent
     // that turns about its axis.
     wristY.setParentPlannedSpeed(elbowPlan.speed());
+    wristY.setBaseTurnRate(basePlan.speed());
   }
   // Y settles only after the shoulder and the elbow have (see Servo::setAncestorsSettling()).
   wristY.setAncestorsSettling((shoulder.isOnline() && (shoulder.status.load() & ARM_SETTLING) != 0) ||
@@ -335,6 +336,7 @@ Vector3 ArmWrist::trackTick() {
   }
   setStreamWaiting(wristY.isStreamWaiting());
   setSettling(wristY.isStreamSettling());
+  setBlocked(wristY.isBlocked());
   updateStatuses();
   return physicalAngles;
 }
@@ -562,6 +564,9 @@ ArmWrist::ArmWrist(const uint memsSdaPin, const uint memsSclPin,
   // interleaved) at 0.11 s it ran past its target by 1.5deg at most on average against 3.6 at 0.08 and
   // 1.6 at 0.14, its error peaked at 4.6 against 5.3 and 5.1, and it settled 3.7 against 4.3 and 3.9.
   wristY.setVelocityLead(0.11f);
+  // Blocked (see BLOCK_DETECT_MS): above its unblocked error peaks of 2026-11-27 (p98 9.4, max 12.6 -
+  // its pendulum swing crossing vertical).
+  wristY.setBlockDetect(10.0f, 18.0f, 5.0f);
   wristY.setHoldHysteresis(HOLD_WAKE_DEG, HOLD_WAKE_MS, HOLD_WAKE_NOW_DEG);
   // Active damping of Y, like the shoulder's (see ArmShoulder's) - with it and the elbow's the whole
   // arm answers a push (2026-11-06). Its IMU is on I2C at 10 ms, so the rate is coarser.
@@ -620,6 +625,10 @@ void ArmWrist::busReceiveCallback(can2040_msg frame) {
     if ((uint16_t)load != PARAMETER_IS_NAN) {
       wristY.setGravityLoad(load / 1000.0f);
     }
+    const uint16_t flags = (frame.data32[1] >> 16) & 0xFFFF;  // PARAMETER_IS_NAN: an older host
+    const bool retreat = flags != PARAMETER_IS_NAN && (flags & GRAVITY_FLAG_RETREAT) != 0;
+    wristY.setStreamRetreat(retreat);
+    wristZ.setStreamRetreat(retreat);
     return;
   }
 
@@ -639,6 +648,14 @@ void ArmWrist::busReceiveCallback(can2040_msg frame) {
   }
 
   // The elbow's waypoints (the forearm's absolute tilt), for the planned speed Y turns against.
+  // The shoulder's waypoints, for shoulder-z's turn (see BASE_TURN_HOLD_MS).
+  if (frame.id == CAN_SHOULDER_SET_YZ_DEGREE) {
+    const uint16_t angleZS = (frame.data32[0] >> 16) & 0xFFFF;
+    const uint16_t timeMS = frame.data32[1] & 0xFFFF;
+    basePlan.waypoint(angleZS == PARAMETER_IS_NAN ? NAN : angleZS / 10.0f, timeMS == PARAMETER_IS_NAN ? 0 : timeMS);
+    return;
+  }
+
   if (frame.id == CAN_ELBOW_SET_Y_DEGREE) {
     uint32_t raw = frame.data32[0];
     uint16_t angleYS = raw & 0xFFFF;

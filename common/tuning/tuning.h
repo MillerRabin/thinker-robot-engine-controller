@@ -56,7 +56,11 @@
 #define TUNE_LEAD_BREAK_FADE 31     // s, Servo::setLeadBreakFade() (0 = off)
 #define TUNE_LEAD_KINETIC 32        // share, Servo::setLeadKinetic() (0 = off)
 #define TUNE_LEAD_ARRIVE 33         // deg, Servo::setLeadArrive() (0 = off)
-#define TUNE_PARAM_COUNT 33
+#define TUNE_BASE_TURN_GATE 34      // deg/s, Servo::setBaseTurnGate() (0 = off)
+#define TUNE_BLOCK_LAG 35           // deg, Servo::setBlockDetect() (0 = off)
+#define TUNE_BLOCK_ERROR 36         // deg, Servo::setBlockDetect() (0 = off)
+#define TUNE_BLOCK_PUSH 37          // deg, Servo::setBlockDetect() (0 = off)
+#define TUNE_PARAM_COUNT 37
 
 struct TuneRequest {
   uint8_t joint;

@@ -10,6 +10,7 @@
 #include "../../common/quaternion/quaternion.h"
 #include "../../common/remoteElbow/remoteElbow.h"
 #include "../../common/servo/servo.h"
+#include "../../common/plannedSpeed/plannedSpeed.h"
 #include "../../common/statusLed/statusLed.h"
 
 #include "pico/stdlib.h"
@@ -19,6 +20,7 @@
 class ArmShoulder : public ArmPart {
 private:
   LocalBNO imu;
+  PlannedSpeed basePlan;  // its own Z's waypoints, see BASE_TURN_HOLD_MS
   static void engineTask(void *instance);
   void busReceiveCallback(can2040_msg frame);
   TaskHandle_t taskHandle = NULL;

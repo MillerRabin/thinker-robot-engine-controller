@@ -66,6 +66,7 @@ public:
   void publishPair(uint32_t id, float a, float b);
   void setSettling(bool value);
   void setIMURecovering(bool value);
+  void setBlocked(bool value);
   void setUpgrading(bool value);
   void setUseIMUStatus(uint8_t mode);
   void setOffsetZYX(const float angleX, const float angleY, const float angleZ,

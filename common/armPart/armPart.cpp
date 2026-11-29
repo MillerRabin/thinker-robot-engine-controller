@@ -191,6 +191,14 @@ void ArmPart::setIMURecovering(bool value) {
   }
 }
 
+void ArmPart::setBlocked(bool value) {
+  if (value) {
+    statuses |= ARM_BLOCKED;
+  } else {
+    statuses &= ~ARM_BLOCKED;
+  }
+}
+
 void ArmPart::setSettling(bool value) {
   if (value) {
     statuses |= ARM_SETTLING;

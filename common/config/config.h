@@ -27,9 +27,12 @@
 // reboot goes back to the compiled defaults.
 #define CAN_TUNE 0x0B
 // The gravity torque on each pitch joint as the host's model has it for the waypoint it sends next:
-// int16 x1000 shoulder-y, elbow-y, wrist-y, then unused - a share of the joint's reference load,
-// positive pulling the joint toward growing commands (see Servo::setGravityLoad()).
+// int16 x1000 shoulder-y, elbow-y, wrist-y - a share of the joint's reference load, positive pulling
+// the joint toward growing commands (see Servo::setGravityLoad()) - then that waypoint's flags
+// (GRAVITY_FLAG_*; PARAMETER_IS_NAN from an older host: none).
 #define CAN_GRAVITY_LOADS 0x0C
+// The waypoint is the host's back-off from a block (see Servo::setStreamRetreat()).
+#define GRAVITY_FLAG_RETREAT 0x0001
 
 #define USE_IMU_NOT_USE 0
 #define USE_IMU_USE 1
@@ -242,6 +245,55 @@
 // yanked the link back when it got there (2026-11-10). A setpoint within STREAM_STILL_DEG of where its
 // link started is a joint the plan doesn't move (Servo::setStreamCorrectWhenStill()).
 #define STREAM_STILL_DEG 1.0f
+// While the base turns (Servo::setBaseTurnGate()), and this long after, a pitch joint's stream holds
+// its correction: the BNO's fusion doesn't keep up with the turn. Measured live (2026-11-27, the arm
+// out front - shoulder, elbow, wrist 30deg - turning shoulder-z 0 -> +45 -> -45 -> 0 in 3-4 s): the
+// pitch readings of the shoulder and the elbow went 1-2deg off while it turned and came back ~1.5deg
+// in 0.3 s when it stopped, each IMU 2-4deg off its own accelerometer (0.1-0.8 at rest, under the
+// fusion gates); the corrections chased that - the shoulder's command 2.6-5.9deg, the elbow turning
+// against it - and once the readings came back the elbow settled 2-7deg, the wrist up to 5.7.
+#define BASE_TURN_HOLD_MS 500
+// A stream's joint is blocked (Servo::setBlockDetect()) when for BLOCK_DETECT_MS it lags its moving
+// plan by more than its block lag while its link moves at under BLOCK_STALL_SHARE of the plan's speed,
+// or is off its setpoint either way by more than its block error. Then it stops pushing - its command
+// back to where the link is - holds there, and reports ARM_BLOCKED: the host stops the move. Measured
+// live (2026-11-27, the arm blocked by an object on its way back): the shoulder, the elbow and the
+// wrist fell 9-24deg behind in 0.5 s, and only the wrist's correction reaching its bound stopped the
+// move 0.7 s later; in unblocked moves that day their error peaks were (p98/max) 4.5/6.9, 7.1/10.0,
+// 9.4/12.6, the elbow standing still at the start up to 7.9deg behind before breaking away. Then
+// (the same evening, the forearm held by hand on the way to park): the wrist stopped as stalled 24.5deg
+// behind, the elbow as pushed 18.8deg off, 0.6-0.8 s after their errors began to grow, both commands
+// backed off; in 16 unblocked moves before it none tripped (peaks 3.9, 6.3, 8.2).
+#define BLOCK_DETECT_MS 200
+#define BLOCK_STALL_SHARE 0.3f
+#define BLOCK_MIN_PLAN_SPEED_DEG_PER_SEC 3.0f
+#define BLOCK_PLAN_SPEED_TAU_SEC 0.1f
+// At the end of a move both miss a block: the plan hardly moves, and a held link 5-8deg off is under
+// the error bounds - while the correction pushes on: measured live (2026-11-27, the forearm held at
+// the end of the move to park) the wrist's went to its 12deg bound, the elbow's to 6.6, and the
+// settle and the hold after would have pushed on. So once the setpoint has arrived, and in the calm,
+// the settle and the hold, a command pushed toward the goal by over the joint's block push with the
+// link moving under this is blocked too; and so is a stream correction at its bound.
+#define BLOCK_PUSH_STILL_DEG_PER_SEC 1.5f
+// How far a link has to have come this stream before it counts as short of the target (see
+// BLOCK_SHORT_MAX_RATE_DEG_PER_SEC): before its break-away a free link stands behind a moving command as
+// well (the backlash and the servo's lag, up to 7.9deg at the elbow's start, see above). Measured live
+// (2026-11-28, the wrist caught by hand in the last second of the move to park): held at ~64deg while
+// the setpoint went on to ~49, nothing tripped - the plan too slow for the stall check, the push not
+// counted before the setpoint arrived - and only the correction reaching its bound after the hand let
+// go stopped it, the link then catching up at 7.2deg/s. A correction at its bound with the link
+// catching up like that isn't blocked.
+#define BLOCK_PUSH_BREAK_DEG 3.0f
+// A hand doesn't hold a link still: it gives. Measured live (2026-11-28, the wrist held by hand at the
+// end of the move to park, the second try): the link crept on at 2-10deg/s and the push-without-effect
+// count kept starting over; the stream ended 9.8deg short with its correction at its -12 bound, the
+// command ~10deg into the hand, the settle drove it 7 more, and let go the wrist shot 18deg past. In
+// the 16 unblocked moves before it every joint ended its stream within 1.9deg of the target. So once
+// the plan is slow (BLOCK_MIN_PLAN_SPEED_DEG_PER_SEC) or has arrived, a link that has broken away and
+// is still over its block push short of the setpoint, coming on slower than this, for BLOCK_DETECT_MS,
+// is blocked - and so is one still that short once its settle is over. Stopped in a stream, it lets
+// go of all it pushed (see Servo::setStreamRetreat()), not only of the error.
+#define BLOCK_SHORT_MAX_RATE_DEG_PER_SEC 5.0f
 // End-of-stream overshoot shift (Servo::streamTick(), learned by the host): blended in once the
 // setpoint is STREAM_END_ARM_DEG on its way, has peaked at STREAM_END_MIN_PEAK_DEG_PER_SEC or more and
 // slows from that peak (smoothed over STREAM_END_SMOOTH_SEC).
@@ -464,6 +516,9 @@
 // The joint's IMU was reset with the engines on and it holds its command while it re-anchors in place
 // (ArmElbow::recoverInPlace()) - the host stops the running move.
 #define ARM_IMU_RECOVERING 8192
+// The joint stopped a stream as blocked (Servo::isBlocked(), BLOCK_DETECT_MS) - the host stops the
+// running move. Cleared by the joint's next stream. Shoulder: Y, elbow: Y, wrist: Y.
+#define ARM_BLOCKED 16384
 // The status frame's upper half carries the joint's calibrated home commands - the command that holds
 // the calibration pose (2026-11-06, for the kinematics on the host's clients, see
 // ArmPart::setHomeAngles()): bits 32-47 the first, 48-63 the second, 0.01deg each, 0xFFFF = none.

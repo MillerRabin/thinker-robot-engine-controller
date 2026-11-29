@@ -294,6 +294,7 @@ Vector3 ArmShoulder::trackTick() {
     shoulderY.setIMUAngle(physicalAngles.y);
     shoulderY.setLinkRate(rate);
     shoulderY.setFusionError(imu.getFusionDriftDeg());
+    shoulderY.setBaseTurnRate(basePlan.speed());
     shoulderY.allowDither();  // see SHOULDER_DITHER_DEG
     if (!isnan(rate) && fabsf(rate) > DAMPING_TRACE_RATE_DEG_PER_SEC && shoulderY.isTraceIdle()) {
       shoulderY.requestTrace();
@@ -311,6 +312,7 @@ Vector3 ArmShoulder::trackTick() {
   shoulderZ.tick();
   setStreamWaiting(shoulderY.isStreamWaiting());
   setSettling(shoulderY.isStreamSettling());
+  setBlocked(shoulderY.isBlocked());
   publishSettleSpeed(shoulderY.getStreamSettleSpeed());
   updateStatuses();
   return physicalAngles;
@@ -542,6 +544,8 @@ ArmShoulder::ArmShoulder(uint memsSCKPin, uint memsMISOPin, uint memsMOSIPin,
     shoulderY.setLeadKinetic(0.45f);
     shoulderY.setLeadArrive(1.5f);
     shoulderY.setVelocityLead(0.08f);
+    // Blocked (see BLOCK_DETECT_MS): above its unblocked error peaks of 2026-11-27 (p98 4.5, max 6.9).
+    shoulderY.setBlockDetect(6.0f, 12.0f, 4.0f);
     shoulderY.setSagPerLoad(SHOULDER_SAG_PER_LOAD_DEG);
     // Sway diagnosis: does the command swing with the IMU, and which one lags (2026-11-02).
     shoulderY.enableTrace();
@@ -669,6 +673,9 @@ void ArmShoulder::busReceiveCallback(can2040_msg frame) {
     if ((uint16_t)load != PARAMETER_IS_NAN) {
       shoulderY.setGravityLoad(load / 1000.0f);
     }
+    const uint16_t flags = (frame.data32[1] >> 16) & 0xFFFF;  // PARAMETER_IS_NAN: an older host
+    const bool retreat = flags != PARAMETER_IS_NAN && (flags & GRAVITY_FLAG_RETREAT) != 0;
+    shoulderY.setStreamRetreat(retreat);  // Z runs on its servo's own position: nothing to let go of
     return;
   }
   if (frame.id == CAN_TUNE) {
@@ -697,6 +704,7 @@ void ArmShoulder::busReceiveCallback(can2040_msg frame) {
     timeMS = (timeMS == PARAMETER_IS_NAN) ? 0 : timeMS;
     // The host's end-of-stream shift for Y, 0.01deg signed (see Servo::setStreamEndShift()).
     const uint16_t shiftYS = (raw1 >> 16) & 0xFFFF;
+    basePlan.waypoint(angleZ, timeMS);  // Z's turn, for Y's correction (see BASE_TURN_HOLD_MS)
 
     // A short timeMS is a waypoint of a stream (a straight-line move) - see Servo::streamTo().
     const bool stream = (timeMS > 0 && timeMS <= STREAM_MAX_MS);

@@ -25,6 +25,7 @@ private:
   DampingMonitor dampingMonitor{"elbow y"};
   // The shoulder's planned speed while it streams, off its waypoints on the bus.
   PlannedSpeed shoulderPlan;
+  PlannedSpeed basePlan;  // shoulder-z's, see BASE_TURN_HOLD_MS
   static void engineTask(void *instance);
   void busReceiveCallback(can2040_msg frame);
   bool calibrateYLoop();
