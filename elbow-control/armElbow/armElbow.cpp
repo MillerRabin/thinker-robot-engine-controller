@@ -220,6 +220,7 @@ bool ArmElbow::calibrateYLoop() {
       (seedError / ELBOW_Y_MAX_RECOVERY_SPEED) * 1000.0f,
       (float)ELBOW_Y_BASE_RECOVERY_TIME_MS, 10000.0f);
   LogQueue::Log("[DIAG] calibrateYLoop: seedError=%.2f recoveryTimeMs=%u\n", seedError, recoveryTimeMs);
+  elbowY.forgetGravityLoad();
   elbowY.setTargetAngle(90.0f, recoveryTimeMs, ELBOW_DEAD_ZONE);
   TickType_t stableSince = 0;
   bool ok = true;
@@ -573,6 +574,7 @@ void ArmElbow::busReceiveCallback(can2040_msg frame) {
     const uint16_t flags = (frame.data32[1] >> 16) & 0xFFFF;  // PARAMETER_IS_NAN: an older host
     const bool retreat = flags != PARAMETER_IS_NAN && (flags & GRAVITY_FLAG_RETREAT) != 0;
     elbowY.setStreamRetreat(retreat);
+    elbowY.setStreamRetreatWay(retreat ? GRAVITY_RETREAT_WAY(flags, 1) : 0);
     return;
   }
 

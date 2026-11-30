@@ -144,6 +144,7 @@ bool ArmShoulder::calibrateYLoop() {
       (seedError / SHOULDER_Y_MAX_RECOVERY_SPEED) * 1000.0f,
       (float)SHOULDER_Y_RECOVERY_TIME_MS, 10000.0f);
   LogQueue::Log("[DIAG] calibrateYLoop: seedError=%.2f recoveryTimeMs=%u\n", seedError, recoveryTimeMs);
+  shoulderY.forgetGravityLoad();
   shoulderY.setTargetAngle(SHOULDER_Y_HOME_POSITION, recoveryTimeMs, SHOULDER_DEAD_ZONE);
   TickType_t stableSince = 0;
   uint32_t iterations = 0;
@@ -768,6 +769,7 @@ void ArmShoulder::busReceiveCallback(can2040_msg frame) {
     const uint16_t flags = (frame.data32[1] >> 16) & 0xFFFF;  // PARAMETER_IS_NAN: an older host
     const bool retreat = flags != PARAMETER_IS_NAN && (flags & GRAVITY_FLAG_RETREAT) != 0;
     shoulderY.setStreamRetreat(retreat);  // Z runs on its servo's own position: nothing to let go of
+    shoulderY.setStreamRetreatWay(retreat ? GRAVITY_RETREAT_WAY(flags, 0) : 0);
     return;
   }
   if (frame.id == CAN_TUNE) {

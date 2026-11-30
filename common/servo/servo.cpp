@@ -135,6 +135,9 @@ bool Servo::setTargetAngle(const float angle, uint16_t newTimeMS,
   holdWaking = false;
   planSettling = false;
   planZone = -1;
+  // A new target, a new rest (see trackRestOffset()): measured live (2026-11-29), the offset taken in
+  // calibration's settle read 5-6deg wound in the engine loop's frame, and tripped "held at rest".
+  restOffset = NAN;
   targetAngle = angle;
   setDeadZone(newDeadZone);
   setTimeMS(newTimeMS);
@@ -170,6 +173,7 @@ void Servo::beginStream(float angle, uint16_t newTimeMS) {
   streamBlockedSec = 0.0f;
   streamPlanSpeedLP = 0.0f;
   blocked = false;
+  restOffset = NAN;  // another pose, another load
   streamPausedFusionMax = 0.0f;
   streamLeadDir = 0;
   streamLeadFrom = angle;
@@ -209,7 +213,7 @@ void Servo::beginStream(float angle, uint16_t newTimeMS) {
   }
 }
 
-bool Servo::streamTo(const float angle, uint16_t newTimeMS, float newDeadZone) {
+bool Servo::streamTo(float angle, uint16_t newTimeMS, float newDeadZone) {
   if (isnan(angle) || angle < safeMinDegree || angle > safeMaxDegree) {
     return false;
   }
@@ -631,7 +635,7 @@ void Servo::streamSettle(absolute_time_t now, float error) {
   // A back-off from a block (see setStreamRetreat()) that ended further back than asked stays there:
   // its settle would take it back toward what blocked it - measured live (2026-11-28), the wrist's
   // settled 11.2deg back that way over 5 s. Held where it is, so the hold doesn't either.
-  if (streamRetreat && streamRetreatDir != 0 && !isnan(error) && error * streamRetreatDir < 0.0f) {
+  if (streamRetreat && retreatWay() != 0 && !isnan(error) && error * retreatWay() < 0.0f) {
     LogQueue::Log("Servo pin=%u retreat end: %.2fdeg further back than asked - staying there\n", pin, fabsf(error));
     setTargetAngle(imuAngle, 500, deadZone);
     return;
@@ -784,12 +788,16 @@ float Servo::tune(uint8_t param, bool set, float value) {
   case TUNE_BLOCK_PUSH:
     if (apply) blockPushDeg = clampTo(0.0f, 30.0f);
     return blockPushDeg;
+  case TUNE_LET_GO:
+    if (apply) letGoSec = clampTo(0.0f, 2.0f);
+    return letGoSec;
   default:
     return NAN;
   }
 }
 
 bool Servo::planMove(const float angle, uint16_t newTimeMS, float newDeadZone) {
+  restOffset = NAN;  // see beginStream()
   if (isnan(imuAngle) || isnan(physicalAngle) || isnan(targetAngle)) {
     planActive = false;
     return setTargetAngle(angle, newTimeMS, newDeadZone);
@@ -952,9 +960,11 @@ void Servo::foldFrameOffset() {
 
 void Servo::tick() {
   retreatTick();
+  letGoTick();
   const float before = physicalAngle;
   tickCommand();
   pushTick(before);
+  restBlockTick();
   ditherTick();
   applyDamping();
 }
@@ -992,6 +1002,82 @@ void Servo::pushTick(float before) {
   }
 }
 
+// The rest offset (see restOffset): while the joint rests within REST_OFFSET_MAX_ERROR_DEG of its target
+// and its link is still. The hold's branches that leave the command alone call it.
+void Servo::trackRestOffset(int64_t dtUs, float absError) {
+  if (absError > REST_OFFSET_MAX_ERROR_DEG || isnan(linkRate) || fabsf(linkRate) > REST_OFFSET_STILL_DEG_PER_SEC ||
+      isnan(physicalAngle) || isnan(imuAngle)) {
+    return;
+  }
+  const float offset = physicalAngle - imuAngle;
+  const float k = std::min(1.0f, dtUs / (REST_OFFSET_TAU_SEC * 1000000.0f));
+  restOffset = isnan(restOffset) ? offset : restOffset + (offset - restOffset) * k;
+}
+
+// See REST_OFFSET_MAX_ERROR_DEG: held at rest.
+void Servo::restBlockTick() {
+  const absolute_time_t now = get_absolute_time();
+  const float dtSec = is_nil_time(restBlockAt) ? 0.0f : std::min(absolute_time_diff_us(restBlockAt, now) / 1000000.0f, 0.05f);
+  restBlockAt = now;
+  const bool holding = !streamActive && !streamWaiting && !planActive && !planSettling;
+  if (blockPushDeg <= 0.0f || blocked || !holding || isnan(restOffset) || isnan(imuAngle) || isnan(physicalAngle) ||
+      isnan(targetAngle) || isnan(linkRate) || fusionErrorDeg > fusionGateDeg) {
+    restBlockSec = 0.0f;
+    return;
+  }
+  const float error = targetAngle - imuAngle;
+  const float wound = physicalAngle - (imuAngle + restOffset);
+  // The link pushed off its target too, past the hold's wake: a child turning its command to keep its
+  // absolute angle while its parent's hold corrects winds it as far with the link still, but keeps
+  // that link within the wake.
+  const float offTarget = std::max(isnan(holdWakeDeg) ? 0.0f : holdWakeDeg, 0.5f * blockPushDeg);
+  const float preload = isnan(gravityLoad) ? 0.0f : std::min(1.0f, fabsf(gravityLoad) / REST_BLOCK_PRELOAD_LOAD);
+  const float push = blockPushDeg + REST_BLOCK_FREE_PLAY_DEG * (1.0f - preload);
+  const bool held = fabsf(wound) > push && wound * error > 0.0f && fabsf(error) >= offTarget &&
+                    fabsf(linkRate) < BLOCK_SHORT_MAX_RATE_DEG_PER_SEC;
+  restBlockSec = held ? restBlockSec + dtSec : 0.0f;
+  if (restBlockSec >= BLOCK_DETECT_MS / 1000.0f) {
+    LogQueue::Log("Servo pin=%u held at rest: the command %.1fdeg past where it rests for the link (rest offset "
+                  "%.1f, over %.1f at load %.2f), the link %.1fdeg off its target at %.1f deg/s\n", pin, wound,
+                  restOffset, push, gravityLoad, error, linkRate);
+    declareBlocked("held at rest", error, 0.0f);
+    restBlockSec = 0.0f;
+  }
+}
+
+// The command back by pushed - over letGoSec on a minimum-jerk curve (LET_GO_SEC), at once at 0. One still
+// under way takes the new one on with what it has left.
+void Servo::letGo(float pushed) {
+  if (isnan(pushed) || isnan(physicalAngle)) {
+    return;
+  }
+  if (letGoSec <= 0.0f) {
+    physicalAngle = std::clamp(physicalAngle - pushed, safeMinDegree, safeMaxDegree);
+    setDegreeDirect(physicalAngle);
+    return;
+  }
+  letGoTotal = (letGoActive ? letGoTotal - letGoDone : 0.0f) + pushed;
+  letGoDone = 0.0f;
+  letGoStartAt = get_absolute_time();
+  letGoActive = true;
+}
+
+void Servo::letGoTick() {
+  if (!letGoActive || isnan(physicalAngle)) {
+    return;
+  }
+  const float t = letGoSec <= 0.0f ? 1.0f
+                                   : absolute_time_diff_us(letGoStartAt, get_absolute_time()) / (letGoSec * 1000000.0f);
+  const float s = t >= 1.0f ? 1.0f : t * t * t * (10.0f - 15.0f * t + 6.0f * t * t);
+  const float done = letGoTotal * s;
+  physicalAngle = std::clamp(physicalAngle - (done - letGoDone), safeMinDegree, safeMaxDegree);
+  letGoDone = done;
+  setDegreeDirect(physicalAngle);
+  if (t >= 1.0f) {
+    letGoActive = false;
+  }
+}
+
 // See setStreamRetreat().
 void Servo::retreatTick() {
   const bool asked = streamRetreatAsked;
@@ -1016,8 +1102,7 @@ void Servo::retreatTick() {
   const float pushed = lag + streamCorrection + lead + streamVelLead;
   LogQueue::Log("Servo pin=%u retreat: letting go of %.1fdeg (lag %.1f, correction %.1f, lead %.1f, velocity "
                 "lead %.1f)\n", pin, pushed, lag, streamCorrection, lead, streamVelLead);
-  physicalAngle = std::clamp(physicalAngle - pushed, safeMinDegree, safeMaxDegree);
-  setDegreeDirect(physicalAngle);
+  letGo(pushed);
   // From where the link is, held there until the back-off's first waypoint (the host's, from where the
   // arm is). Started from the setpoint instead, the entry gap took the lag let go of back into the
   // command - measured live (2026-11-28): the wrist, held 13.1deg behind, let go of 25.7deg and its
@@ -1031,16 +1116,19 @@ void Servo::retreatTick() {
 void Servo::declareBlocked(const char *why, float error, float planSpeed) {
   // Stop pushing: the command back by what the link is off - in a stream by all it pushed with, the
   // correction and the leads too (see BLOCK_SHORT_MAX_RATE_DEG_PER_SEC) - and hold the link there.
+  // Holding at rest, back to where the command rests for the link where it is (trackRestOffset()): not
+  // by the error - the command sits ~9deg off the IMU there under the load, and measured live
+  // (2026-11-29, the elbow at the down pose) that let go of 18deg pushed it 9deg on into the hand.
   const float pushed = streamActive ? (streamSetpoint + streamEntry + streamShift - imuAngle) + streamCorrection +
                                           streamLeadDir * streamLead + streamVelLead
-                                    : error;
+                       : !isnan(restOffset) ? physicalAngle - (imuAngle + restOffset)
+                                            : error;
   // The last stream's way, in it or after: a back-off goes against it (see streamSettle()).
   streamRetreatDir = streamTarget > streamStartIMU ? -1 : streamTarget < streamStartIMU ? 1 : 0;
   LogQueue::Log("Servo pin=%u BLOCKED (%s): %.1fdeg off, the link at %.1f deg/s against the plan's %.1f - "
                 "letting go of %.1fdeg, holding where it is\n", pin, why, error, isnan(linkRate) ? 0.0f : linkRate,
                 planSpeed, pushed);
-  physicalAngle = std::clamp(physicalAngle - pushed, safeMinDegree, safeMaxDegree);
-  setDegreeDirect(physicalAngle);
+  letGo(pushed);
   setTargetAngle(imuAngle, 500, deadZone);
   blocked = true;
   pushedDeg = 0.0f;
@@ -1170,6 +1258,7 @@ void Servo::tickCommand() {
   if (holdSettled && !isnan(holdWakeDeg)) {
     if (absError <= holdWakeDeg) {
       holdWaking = false;
+      trackRestOffset(dtUs, absError);
       resetCorrection();
       return;
     }
@@ -1190,6 +1279,7 @@ void Servo::tickCommand() {
   if (absError <= deadZone) {
     holdSettled = true;
     gentleHold = false;
+    trackRestOffset(dtUs, absError);
     resetCorrection();
     return;
   }
@@ -1367,6 +1457,10 @@ void Servo::traceTick(absolute_time_t now) {
 }
 
 void Servo::setIMUAngle(float value) {
+  // A jump - a re-anchored IMU, another frame - isn't the link moving: the rest offset is gone with it.
+  if (!isnan(value) && !isnan(rawIMUAngle) && fabsf(value - rawIMUAngle) > REST_OFFSET_JUMP_DEG) {
+    restOffset = NAN;
+  }
   rawIMUAngle = value;
   // Propagate NaN rather than keeping a stale value - tick()'s NaN guard must see it and freeze.
   if (isnan(value)) {

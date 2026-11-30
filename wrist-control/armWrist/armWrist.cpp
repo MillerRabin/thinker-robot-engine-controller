@@ -143,6 +143,7 @@ bool ArmWrist::calibrateYLoop() {
       (seedError / WRIST_Y_MAX_RECOVERY_SPEED) * 1000.0f,
       (float)WRIST_Y_RECOVERY_TIME_MS, 10000.0f);
   LogQueue::Log("[DIAG] wrist calibrateYLoop: seedError=%.2f recoveryTimeMs=%u\n", seedError, recoveryTimeMs);
+  wristY.forgetGravityLoad();
   wristY.setTargetAngle(WRIST_Y_HOME_POSITION, recoveryTimeMs, WRIST_DEAD_ZONE);
   TickType_t stableSince = 0;
   uint32_t iterations = 0;
@@ -628,6 +629,7 @@ void ArmWrist::busReceiveCallback(can2040_msg frame) {
     const uint16_t flags = (frame.data32[1] >> 16) & 0xFFFF;  // PARAMETER_IS_NAN: an older host
     const bool retreat = flags != PARAMETER_IS_NAN && (flags & GRAVITY_FLAG_RETREAT) != 0;
     wristY.setStreamRetreat(retreat);
+    wristY.setStreamRetreatWay(retreat ? GRAVITY_RETREAT_WAY(flags, 2) : 0);
     wristZ.setStreamRetreat(retreat);
     return;
   }

@@ -60,7 +60,8 @@
 #define TUNE_BLOCK_LAG 35           // deg, Servo::setBlockDetect() (0 = off)
 #define TUNE_BLOCK_ERROR 36         // deg, Servo::setBlockDetect() (0 = off)
 #define TUNE_BLOCK_PUSH 37          // deg, Servo::setBlockDetect() (0 = off)
-#define TUNE_PARAM_COUNT 37
+#define TUNE_LET_GO 38              // s, Servo::letGo()'s time (0 = at once)
+#define TUNE_PARAM_COUNT 38
 
 struct TuneRequest {
   uint8_t joint;

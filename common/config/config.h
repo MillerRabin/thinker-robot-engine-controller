@@ -33,6 +33,13 @@
 #define CAN_GRAVITY_LOADS 0x0C
 // The waypoint is the host's back-off from a block (see Servo::setStreamRetreat()).
 #define GRAVITY_FLAG_RETREAT 0x0001
+// The back-off's way for each joint, in its module's angles (k: 0 shoulder-y, 1 elbow-y, 2 wrist-y; both
+// clear: not known) - see Servo::setStreamRetreatWay().
+#define GRAVITY_FLAG_RETREAT_GROW(k) (1u << (1 + 2 * (k)))
+#define GRAVITY_FLAG_RETREAT_SHRINK(k) (1u << (2 + 2 * (k)))
+// The way a GRAVITY_FLAG_* set gives joint k: +1, -1, 0 not known.
+#define GRAVITY_RETREAT_WAY(flags, k) \
+  (((flags) & GRAVITY_FLAG_RETREAT_GROW(k)) ? 1 : ((flags) & GRAVITY_FLAG_RETREAT_SHRINK(k)) ? -1 : 0)
 
 #define USE_IMU_NOT_USE 0
 #define USE_IMU_USE 1
@@ -294,6 +301,28 @@
 // is blocked - and so is one still that short once its settle is over. Stopped in a stream, it lets
 // go of all it pushed (see Servo::setStreamRetreat()), not only of the error.
 #define BLOCK_SHORT_MAX_RATE_DEG_PER_SEC 5.0f
+// At rest, holding: the command off where it rests for the link where it is (the rest offset, see
+// Servo::trackRestOffset()) by over blockPush toward the goal, the link slower than
+// BLOCK_SHORT_MAX_RATE_DEG_PER_SEC, for BLOCK_DETECT_MS - something holds it, and the hold winds up
+// against it. Measured live (2026-11-29, the down pose, the claw pushed up by hand): the elbow's hold
+// wound its command 14deg down while the hand gave - the link moving, pushTick never counted it.
+// The rest offset taken while the joint rests within this of its target, its link slower than
+// REST_OFFSET_STILL_DEG_PER_SEC, low-passed over REST_OFFSET_TAU_SEC.
+// A block's and a back-off's let-go (Servo::letGo()) over this long, on a minimum-jerk curve: let go of at
+// once (18-29deg), the arm sprang off the hand that held it - asked softer and slower (2026-11-29).
+#define LET_GO_SEC 0.4f
+#define REST_OFFSET_MAX_ERROR_DEG 1.0f
+#define REST_OFFSET_STILL_DEG_PER_SEC 0.5f
+#define REST_OFFSET_TAU_SEC 0.5f
+#define REST_OFFSET_JUMP_DEG 3.0f  // per reading: an IMU jump, not the link (0.5deg at 100 deg/s)
+// Held at rest needs the command this much further past its rest with no gravity load on the joint,
+// falling off to none at REST_BLOCK_PRELOAD_LOAD and over (the host's last load; none known after a
+// calibration): nothing presses the gears to one side, the link floats in the play. Measured live
+// (2026-11-30, vertical after calibration): the elbow's link tipped 3.6deg over with its command still,
+// its hold turned the command 3.1deg back before it took the link - 6.6 wound, "held at rest" (the wrist
+// 6.2, the day before). Pushed by hand under load it was 11-13.
+#define REST_BLOCK_FREE_PLAY_DEG 4.0f
+#define REST_BLOCK_PRELOAD_LOAD 0.3f
 // End-of-stream overshoot shift (Servo::streamTick(), learned by the host): blended in once the
 // setpoint is STREAM_END_ARM_DEG on its way, has peaked at STREAM_END_MIN_PEAK_DEG_PER_SEC or more and
 // slows from that peak (smoothed over STREAM_END_SMOOTH_SEC).

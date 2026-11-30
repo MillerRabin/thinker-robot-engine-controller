@@ -208,6 +208,17 @@ private:
   float streamPlanSpeedLP = 0.0f;     // deg/s, the plan's speed for the block check
   bool blocked = false;
   float frameOffset = 0.0f;  // see setFrameOffset()
+  // The command less the IMU while the joint rests at its target, this hold's (NAN: not known - a move
+  // since): where the command rests for the link where it is (see trackRestOffset()).
+  float restOffset = NAN;
+  float restBlockSec = 0.0f;           // how long it has looked held at rest in a row
+  // The let-go under way (see letGo()): all of it, how much is done, since when.
+  float letGoSec = LET_GO_SEC;         // TUNE_LET_GO
+  float letGoTotal = 0.0f;
+  float letGoDone = 0.0f;
+  absolute_time_t letGoStartAt = 0;
+  bool letGoActive = false;
+  absolute_time_t restBlockAt = 0;
   absolute_time_t streamWaypointAt = 0;  // the last waypoint (streamTo()): a blocked joint's move goes on
   // This stream is the host's back-off from a block (see setStreamRetreat()); asked by the CAN handler,
   // taken up in tick().
@@ -216,6 +227,8 @@ private:
   // The way back from what blocked it: against the travel of the stream it was stopped or let go in
   // (+-1; 0: not known) - a retreat's settle never goes the other way (see streamSettle()).
   int8_t streamRetreatDir = 0;
+  volatile int8_t streamRetreatWayAsked = 0;  // see setStreamRetreatWay()
+  int8_t retreatWay() const { return streamRetreatWayAsked != 0 ? streamRetreatWayAsked : streamRetreatDir; }
   float streamPausedFusionMax = 0.0f;
   bool streamCorrectWhenStill = true; // see setStreamCorrectWhenStill()
   // Break-away lead (see setBreakawayLead(), STREAM_LEAD_*): learned [0] lifting, [1] lowering, at the
@@ -598,6 +611,8 @@ public:
     gravityLoad = load;
     gravityLoadAt = get_absolute_time();
   }
+  // A calibration: the last load was for a pose the arm has left (REST_BLOCK_FREE_PLAY_DEG).
+  void forgetGravityLoad() { gravityLoad = NAN; }
   // The host's back-off from a block (GRAVITY_FLAG_RETREAT, with each waypoint's load): from its first
   // waypoint the command lets go of what pushed - the lag behind the setpoint, the correction, the
   // leads - the stream starts over from where the link is, and runs with no correction and no leads.
@@ -607,8 +622,20 @@ public:
   // it near balance at park until the settle, then the shoulder fell 8deg, the elbow 13 and the wrist 21
   // with it, the tip 8 cm down, and the settles took 9 s to bring it back.
   void setStreamRetreat(bool on) { streamRetreatAsked = on; }
+  // The back-off's way for this joint, the host's (GRAVITY_FLAG_RETREAT_GROW): +1 growing angles, -1
+  // shrinking, 0 not known (then the way against its last stream's travel). Off the obstacle - the
+  // way the block pushed it (the host's yield) or back along the path: the back-off never settles the
+  // other way after it ends. Not its waypoints: one behind the link taken as where the link is made the
+  // joint limp that way - measured live (2026-11-29, held from below on the way down to park), the
+  // command followed the link as the hand and then gravity took it, the elbow unbent 74deg and the wrist
+  // 58, and the arm went over the top to the other side.
+  void setStreamRetreatWay(int8_t way) { streamRetreatWayAsked = way; }
   void tick();
   void pushTick(float before);
+  void restBlockTick();
+  void letGo(float pushed);
+  void letGoTick();
+  void trackRestOffset(int64_t dtUs, float absError);
   void declareBlocked(const char *why, float error, float planSpeed);
   void beginStream(float angle, uint16_t newTimeMS);
   void retreatTick();
